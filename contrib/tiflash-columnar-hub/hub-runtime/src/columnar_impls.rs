@@ -130,9 +130,9 @@ impl From<crate::Error> for ColumnarReaderPtr {
                 error: build_from_string(err.to_string().into_bytes()),
                 error_type: ColumnarReaderErrorType::PdClientError,
             },
-            crate::Error::Other(err) => Self {
+            err @ (crate::Error::ColumnarUnavailable(_) | crate::Error::Other(_)) => Self {
                 inner,
-                error: build_from_string(err.into_bytes()),
+                error: build_from_string(err.to_string().into_bytes()),
                 error_type: ColumnarReaderErrorType::Other,
             },
         }

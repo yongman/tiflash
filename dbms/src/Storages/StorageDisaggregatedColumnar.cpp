@@ -74,6 +74,7 @@ namespace DB
 {
 namespace ErrorCodes
 {
+extern const int CANNOT_READ_ALL_DATA;
 extern const int COLUMNAR_SNAPSHOT_ERROR;
 } // namespace ErrorCodes
 
@@ -841,10 +842,20 @@ ColumnarReaderPtr createColumnarReader(
     }
     else if (columnar_reader.error_type != ColumnarReaderErrorType::OK)
     {
+        const String reason(columnar_reader.error.buff.data, columnar_reader.error.buff.len);
+        // A coverage gap requires retrying the whole query at the same timestamp.
+        // Retrying just this reader as a region miss can hide the cause until timeout.
+        if (columnar_reader.error_type == ColumnarReaderErrorType::Other && reason.starts_with("[ColumnarUnavailable]"))
+            throw Exception(
+                ErrorCodes::CANNOT_READ_ALL_DATA,
+                "{} (region_id={}, start_ts={})",
+                reason,
+                reader_plan.region_id,
+                shared_context.start_ts);
         auto error_msg = fmt::format(
             "create columnar reader failed, error_type={} error={}",
             static_cast<uint8_t>(columnar_reader.error_type),
-            String(columnar_reader.error.buff.data, columnar_reader.error.buff.len));
+            reason);
         LOG_WARNING(log, "{}", error_msg);
         throw Exception(ErrorCodes::COLUMNAR_SNAPSHOT_ERROR, "{}", error_msg);
     }

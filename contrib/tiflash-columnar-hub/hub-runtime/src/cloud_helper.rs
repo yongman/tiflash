@@ -81,6 +81,7 @@ const BACKOFF_RETRY_COUNT: usize = 5;
 const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
 const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
 const COLUMNAR_INGEST_HEADER: &str = "x-cse-columnar-ingest";
+const COLUMNAR_UNAVAILABLE_HEADER: &str = "x-cse-columnar-unavailable";
 const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
 pub(crate) const DEFAULT_SCHEMA_FILE_CACHE_MAX_KEYSPACES: usize = 1024;
 
@@ -173,6 +174,9 @@ pub enum Error {
     RegionError(kvproto::errorpb::Error),
     #[error("key is locked {0:?}")]
     KeyIsLocked(kvproto::kvrpcpb::LockInfo),
+    // The C++ reader uses this prefix on the existing FFI Other channel.
+    #[error("[ColumnarUnavailable] {0}")]
+    ColumnarUnavailable(String),
     #[error("{0}")]
     Other(String),
 }
@@ -203,7 +207,12 @@ impl From<HttpClientError> for Error {
 
 impl From<kvengine::Error> for Error {
     fn from(error: kvengine::Error) -> Self {
-        Error::Other(error.to_string())
+        match error {
+            kvengine::Error::ColumnarNotReady { .. } | kvengine::Error::MissingColumnarInput(_) => {
+                Error::ColumnarUnavailable(error.to_string())
+            }
+            _ => Error::Other(error.to_string()),
+        }
     }
 }
 
@@ -1009,6 +1018,7 @@ async fn request_snapshot_from_leader(
                 }
                 return Ok(snap);
             }
+            Err(err @ Error::ColumnarUnavailable(_)) => return Err(err),
             Err(err) => {
                 error!(
                     "{} request_snapshot_from_leader failed, other error: {:?}, will retry",
@@ -1054,24 +1064,40 @@ async fn send_req_to_store(
         return Ok((Bytes::new(), true, cache_supported));
     }
     if !resp.status().is_success() {
-        let status = resp.status();
-        let is_protobuf = resp
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .is_some_and(|value| value == tikv_util::http::CONTENT_TYPE_PROTOBUF);
-        let body = hyper::body::to_bytes(resp.into_body()).await?;
-        if is_protobuf {
-            let mut err = kvproto::errorpb::Error::default();
-            if err.merge_from_bytes(&body).is_ok() && err.has_server_is_busy() {
-                return Err(err.into());
-            }
-        }
-        return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
+        let (parts, body) = resp.into_parts();
+        let body = hyper::body::to_bytes(body).await?;
+        return Err(snapshot_http_error(&uri, &parts, &body));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
         Ok(body) => Ok((body, false, cache_supported)),
         Err(e) => Err(Error::Other(format!("{:?}", e))),
     }
+}
+
+fn snapshot_http_error(
+    uri: &hyper::Uri,
+    parts: &hyper::http::response::Parts,
+    body: &Bytes,
+) -> Error {
+    let mut err = kvproto::errorpb::Error::default();
+    if parts
+        .headers
+        .get(hyper::header::CONTENT_TYPE)
+        .is_some_and(|value| value == tikv_util::http::CONTENT_TYPE_PROTOBUF)
+        && err.merge_from_bytes(body).is_ok()
+        && err.has_server_is_busy()
+    {
+        if parts.status == hyper::StatusCode::SERVICE_UNAVAILABLE
+            && parts
+                .headers
+                .get(COLUMNAR_UNAVAILABLE_HEADER)
+                .is_some_and(|value| value == "1")
+        {
+            return Error::ColumnarUnavailable(err.take_message());
+        }
+        return err.into();
+    }
+    Error::Other(format!("{uri:?} {:?}: {body:?}", parts.status))
 }
 
 #[derive(Clone)]
@@ -1557,6 +1583,44 @@ mod tests {
 
     #[test]
     fn snapshot_unavailable_preserves_the_retry_reason() {
+        let uri = hyper::Uri::from_static("http://localhost/kvengine/snapshot/1");
+        let (mut parts, _) = hyper::Response::builder()
+            .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
+            .header(
+                hyper::header::CONTENT_TYPE,
+                tikv_util::http::CONTENT_TYPE_PROTOBUF,
+            )
+            .body(())
+            .unwrap()
+            .into_parts();
+        for error in [
+            kvengine::Error::ColumnarNotReady {
+                table_id: 1,
+                reason: "missing baseline",
+            },
+            kvengine::Error::MissingColumnarInput(42),
+        ] {
+            let mut busy = kvproto::errorpb::Error::default();
+            busy.set_message(error.to_string());
+            busy.mut_server_is_busy().set_reason(error.to_string());
+            let body = Bytes::from(busy.write_to_bytes().unwrap());
+            // A legacy 503 with the same reason still follows the ordinary busy path.
+            assert!(matches!(
+                snapshot_http_error(&uri, &parts, &body),
+                Error::Other(_)
+            ));
+            parts
+                .headers
+                .insert(COLUMNAR_UNAVAILABLE_HEADER, "1".parse().unwrap());
+            let message = format!("[ColumnarUnavailable] {error}");
+            assert_eq!(
+                snapshot_http_error(&uri, &parts, &body).to_string(),
+                message
+            );
+            assert_eq!(Error::from(error).to_string(), message);
+            parts.headers.remove(COLUMNAR_UNAVAILABLE_HEADER);
+        }
+
         let mut busy = kvproto::errorpb::Error::default();
         busy.mut_server_is_busy()
             .set_reason("missing baseline".to_owned());
